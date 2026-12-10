@@ -23,10 +23,17 @@ endif()
 # Core library: audio engine building blocks, no UI dependencies.
 # ---------------------------------------------------------------------------
 add_library(micmonitor_core STATIC
+    src/audio/AudioEngine.cpp
+    src/audio/AudioFormat.cpp
+    src/audio/FormatConverter.cpp
+    src/audio/RingBuffer.cpp
+    src/audio/SampleConversion.cpp
+    src/audio/WaveFormatUtil.cpp
     src/core/AudioDeviceEnumerator.cpp
     src/core/DeviceUtils.cpp
     src/util/HResult.cpp
     src/util/Log.cpp
+    src/util/Mmcss.cpp
     src/util/Text.cpp
 )
 
@@ -40,8 +47,8 @@ target_compile_definitions(micmonitor_core PUBLIC
     _WIN32_WINNT=0x0A00   # IAudioClient3 requires Windows 10 SDK declarations
 )
 
-# ole32: COM runtime, uuid: standard IID/GUID symbols.
-target_link_libraries(micmonitor_core PUBLIC ole32 uuid)
+# ole32: COM runtime, uuid: standard IID/GUID symbols, avrt: MMCSS.
+target_link_libraries(micmonitor_core PUBLIC ole32 uuid avrt)
 
 if(MSVC)
     target_compile_options(micmonitor_core PRIVATE /W4 /utf-8 /permissive-)

@@ -1,0 +1,84 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace micmonitor {
+
+struct EngineConfig {
+    std::wstring inputDeviceId;   // capture endpoint (required)
+    std::wstring outputDeviceId;  // render endpoint (required)
+
+    float volume = 0.8f;          // 0..1, clamped
+
+    // Shared-mode stream buffer durations requested from WASAPI.
+    int captureBufferMs = 20;
+    int renderBufferMs = 20;
+
+    // Render starts once this much audio sits in the ring buffer.
+    int prefillMs = 40;
+};
+
+// Live telemetry. Read from the control thread only.
+struct EngineStats {
+    uint64_t capturedFrames = 0;   // frames produced by the capture thread
+    uint64_t renderedFrames = 0;   // frames delivered to the render endpoint
+    uint64_t droppedFrames = 0;    // frames lost because the ring was full
+    uint64_t underrunFrames = 0;   // silence inserted because the ring ran dry
+    size_t ringFrames = 0;         // current buffered frames
+    size_t ringCapacityFrames = 0;
+    float peakLevel = 0.0f;        // input peak before volume, 0..~1+
+    int captureSampleRate = 0;
+    int captureChannels = 0;
+    int renderSampleRate = 0;
+    int renderChannels = 0;
+    std::wstring inputDeviceName;
+    std::wstring outputDeviceName;
+    std::wstring inputFormat;      // e.g. "48000 Hz / 2ch / float32"
+    std::wstring outputFormat;
+    long fatalHResult = 0;         // first runtime failure, S_OK if none
+};
+
+// WASAPI shared-mode microphone monitoring engine.
+//
+// Threading model:
+//   - control thread: Start/Stop/GetStats/SetVolume
+//   - capture thread: IAudioCaptureClient -> decode/convert -> SPSC ring
+//   - render thread: SPSC ring -> encode -> IAudioRenderClient
+//
+// The audio threads never allocate, lock, log, or touch the UI. Runtime errors
+// surface as EngineStats::fatalHResult and stop the stream.
+class AudioEngine {
+public:
+    AudioEngine();
+    ~AudioEngine();
+
+    AudioEngine(const AudioEngine&) = delete;
+    AudioEngine& operator=(const AudioEngine&) = delete;
+
+    // Starts capture and render threads and waits until both streams are open.
+    // COM must be initialized on the calling thread. On failure `error` holds a
+    // diagnostic message and any partially created resources are released.
+    bool Start(const EngineConfig& config, std::wstring& error);
+
+    // Idempotent. Waits for both audio threads to exit.
+    void Stop();
+
+    bool IsRunning() const noexcept;
+
+    // Thread-safe; applied with a short ramp at the next capture block.
+    void SetVolume(float volume) noexcept;
+
+    EngineStats GetStats() const;
+
+    // Opaque implementation type, public only so out-of-line definitions in
+    // AudioEngine.cpp can name it; users cannot construct or inspect it.
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace micmonitor
