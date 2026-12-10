@@ -28,11 +28,13 @@ bool FormatConverter::Init(const AudioFormat& source, int destinationSampleRate,
 
     source_ = source;
     destinationChannels_ = destinationChannels;
-    framesPerOutputFrame_ = static_cast<double>(source.sampleRate) /
-                            static_cast<double>(destinationSampleRate);
-    if (!(framesPerOutputFrame_ > 0.0)) {
+    baseFramesPerOutputFrame_ = static_cast<double>(source.sampleRate) /
+                                static_cast<double>(destinationSampleRate);
+    if (!(baseFramesPerOutputFrame_ > 0.0)) {
         return false;
     }
+    ratioFactor_ = 1.0;
+    framesPerOutputFrame_ = baseFramesPerOutputFrame_;
 
     Reset();
     initialized_ = true;
@@ -42,7 +44,18 @@ bool FormatConverter::Init(const AudioFormat& source, int destinationSampleRate,
 void FormatConverter::Reset() noexcept
 {
     position_ = 0.0;
+    ratioFactor_ = 1.0;
+    framesPerOutputFrame_ = baseFramesPerOutputFrame_;
     std::memset(previousFrame_, 0, sizeof(previousFrame_));
+}
+
+void FormatConverter::SetRatioFactor(double factor) noexcept
+{
+    if (!(factor >= 0.25) || factor > 4.0) {
+        return;
+    }
+    ratioFactor_ = factor;
+    framesPerOutputFrame_ = baseFramesPerOutputFrame_ * ratioFactor_;
 }
 
 size_t FormatConverter::MaxOutputFrames(size_t sourceFrames) const noexcept

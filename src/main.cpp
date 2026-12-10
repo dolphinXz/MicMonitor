@@ -5,6 +5,7 @@
 
 #include "audio/AudioEngine.h"
 #include "core/AudioDeviceEnumerator.h"
+#include "core/DeviceChangeMonitor.h"
 #include "core/DeviceUtils.h"
 #include "util/HResult.h"
 #include "util/Log.h"
@@ -29,6 +30,8 @@ using micmonitor::AudioDeviceEnumerator;
 using micmonitor::AudioEngine;
 using micmonitor::BuildDeviceLabel;
 using micmonitor::DescribeMixFormat;
+using micmonitor::DeviceChangeEvent;
+using micmonitor::DeviceChangeMonitor;
 using micmonitor::DeviceInfo;
 using micmonitor::EngineConfig;
 using micmonitor::EngineStats;
@@ -315,18 +318,77 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     ::SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     g_ctrlStop.store(false);
 
+    DeviceChangeMonitor deviceChanges;
+    std::wstring monitorError;
+    if (!deviceChanges.Start(monitorError)) {
+        micmonitor::log::Warning("设备变化监听不可用: " + text::ToUtf8(monitorError));
+    }
+
     const auto startTime = std::chrono::steady_clock::now();
     EngineStats stats = initial;
+    bool deviceLost = false;
+    int recoveryAttempts = 0;
+
     while (true) {
         ::Sleep(100);
-        stats = engine.GetStats();
 
+        for (const DeviceChangeEvent& event : deviceChanges.ConsumeEvents()) {
+            const bool touchesSelection =
+                !event.deviceId.empty() &&
+                (event.deviceId == input->id || event.deviceId == output->id);
+            switch (event.kind) {
+            case DeviceChangeEvent::Kind::Removed:
+                if (touchesSelection) {
+                    std::printf("\n");
+                    micmonitor::log::Error("所选音频设备已拔出，返听停止");
+                    deviceLost = true;
+                }
+                break;
+            case DeviceChangeEvent::Kind::StateChanged:
+                if (touchesSelection && (event.newState & DEVICE_STATE_ACTIVE) == 0) {
+                    std::printf("\n");
+                    micmonitor::log::Error("所选音频设备已停用或断开，返听停止");
+                    deviceLost = true;
+                }
+                break;
+            case DeviceChangeEvent::Kind::DefaultChanged:
+                if (event.role == eConsole) {
+                    std::printf("\n");
+                    micmonitor::log::Info(
+                        event.flow == eRender
+                            ? "系统默认输出设备已变化（当前选择保持不变）"
+                            : "系统默认输入设备已变化（当前选择保持不变）");
+                }
+                break;
+            case DeviceChangeEvent::Kind::Added:
+                break;
+            }
+        }
+        if (deviceLost) {
+            break;
+        }
+
+        stats = engine.GetStats();
         if (stats.fatalHResult != 0) {
             std::printf("\n");
             micmonitor::log::Error(
                 "音频流异常: " + text::ToUtf8(text::DescribeHResult(stats.fatalHResult)));
-            break;
+            engine.Stop();
+            if (recoveryAttempts >= 1) {
+                micmonitor::log::Error("自动恢复已达上限，返听停止");
+                break;
+            }
+            ++recoveryAttempts;
+            std::wstring restartError;
+            if (engine.Start(config, restartError)) {
+                micmonitor::log::Info("音频流已自动恢复");
+                stats = engine.GetStats();
+            } else {
+                micmonitor::log::Error("自动恢复失败: " + text::ToUtf8(restartError));
+                break;
+            }
         }
+
         if (_kbhit()) {
             (void)_getch();
             break;
@@ -345,6 +407,7 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     }
 
     std::printf("\n");
+    deviceChanges.Stop();
     engine.Stop();
     ::SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
 
@@ -356,6 +419,17 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     std::printf("  欠载: %llu 帧    丢弃: %llu 帧\n",
                 static_cast<unsigned long long>(stats.underrunFrames),
                 static_cast<unsigned long long>(stats.droppedFrames));
+    if (stats.renderSampleRate > 0 && stats.minRingFrames > 0) {
+        const double minMs = static_cast<double>(stats.minRingFrames) * 1000.0 /
+                             stats.renderSampleRate;
+        const double maxMs = static_cast<double>(stats.maxRingFrames) * 1000.0 /
+                             stats.renderSampleRate;
+        std::printf("  环形水位: %.1f - %.1f ms    时钟校正: %+.0f ppm\n", minMs,
+                    maxMs, static_cast<double>(stats.driftCorrectionPpm));
+    }
+    if (deviceLost) {
+        return 1;
+    }
     if (stats.fatalHResult != 0) {
         micmonitor::log::Error(
             "运行期错误: " + text::ToUtf8(text::DescribeHResult(stats.fatalHResult)));

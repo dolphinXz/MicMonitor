@@ -34,6 +34,12 @@ public:
     const AudioFormat& SourceFormat() const noexcept { return source_; }
     int DestinationChannels() const noexcept { return destinationChannels_; }
 
+    // Clock-drift compensation hook: multiplies the base source-frames-per-
+    // output-frame ratio. Values outside [0.25, 4.0] are ignored. Call from the
+    // capture thread only.
+    void SetRatioFactor(double factor) noexcept;
+    double RatioFactor() const noexcept { return ratioFactor_; }
+
     // Converts up to dstCapacityFrames destination frames. Returns the number of
     // frames written. Source frames not consumed this pass (only possible when
     // the destination capacity is exhausted) are dropped.
@@ -50,7 +56,9 @@ private:
     int destinationChannels_ = 0;
     size_t sourceBytesPerSample_ = 0;
     size_t sourceFrameBytes_ = 0;
-    double framesPerOutputFrame_ = 1.0; // source frames advanced per output frame
+    double baseFramesPerOutputFrame_ = 1.0; // nominal source frames per output frame
+    double framesPerOutputFrame_ = 1.0;     // nominal ratio * ratioFactor_
+    double ratioFactor_ = 1.0;
     double position_ = 0.0;
     float previousFrame_[kMaxChannels]{};
     bool initialized_ = false;

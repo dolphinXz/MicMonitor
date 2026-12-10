@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(MicMonitor
-    VERSION 0.1.0
+    VERSION 0.4.0
     DESCRIPTION "Ultra low latency microphone monitoring for Windows"
     LANGUAGES CXX)
 
@@ -25,11 +25,13 @@ endif()
 add_library(micmonitor_core STATIC
     src/audio/AudioEngine.cpp
     src/audio/AudioFormat.cpp
+    src/audio/DriftController.cpp
     src/audio/FormatConverter.cpp
     src/audio/RingBuffer.cpp
     src/audio/SampleConversion.cpp
     src/audio/WaveFormatUtil.cpp
     src/core/AudioDeviceEnumerator.cpp
+    src/core/DeviceChangeMonitor.cpp
     src/core/DeviceUtils.cpp
     src/util/HResult.cpp
     src/util/Log.cpp

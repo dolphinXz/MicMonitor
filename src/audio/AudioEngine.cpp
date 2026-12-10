@@ -4,6 +4,7 @@
 #include "audio/AudioEngine.h"
 
 #include "audio/AudioFormat.h"
+#include "audio/DriftController.h"
 #include "audio/FormatConverter.h"
 #include "audio/RingBuffer.h"
 #include "audio/SampleConversion.h"
@@ -23,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -209,6 +211,7 @@ struct AudioEngine::Impl {
 
     FloatRingBuffer ring_;
     FormatConverter converter_;
+    DriftController driftController_;
     std::vector<float> convertScratch_;      // converted frames at render rate
     std::vector<uint8_t> silentCaptureBuffer_;
     std::vector<float> renderScratch_;       // frames popped from the ring
@@ -227,6 +230,9 @@ struct AudioEngine::Impl {
     std::atomic<uint64_t> renderedFrames_{0};
     std::atomic<uint64_t> droppedFrames_{0};
     std::atomic<uint64_t> underrunFrames_{0};
+    std::atomic<size_t> minRingFrames_{0};
+    std::atomic<size_t> maxRingFrames_{0};
+    std::atomic<float> driftCorrectionPpm_{0.0f};
 
     // Capture-thread-owned stream state.
     ComPtr<IMMDevice> captureDevice_;
@@ -259,6 +265,7 @@ struct AudioEngine::Impl {
     void CaptureMain();
     void RenderMain();
     void PumpCapture();
+    void AdaptClockDrift();
     void PumpRender();
     void StopCaptureStream();
     void StopRenderStream();
@@ -323,6 +330,10 @@ EngineStats Impl::Stats() const
     stats.underrunFrames = underrunFrames_.load(std::memory_order_relaxed);
     stats.ringFrames = ring_.ReadableFrames();
     stats.ringCapacityFrames = ring_.CapacityFrames();
+    const size_t minRing = minRingFrames_.load(std::memory_order_relaxed);
+    stats.minRingFrames = minRing == std::numeric_limits<size_t>::max() ? 0 : minRing;
+    stats.maxRingFrames = maxRingFrames_.load(std::memory_order_relaxed);
+    stats.driftCorrectionPpm = driftCorrectionPpm_.load(std::memory_order_relaxed);
     stats.peakLevel = peak_.load(std::memory_order_relaxed);
     stats.captureSampleRate = captureFormat_.sampleRate;
     stats.captureChannels = captureFormat_.channels;
@@ -530,6 +541,12 @@ bool Impl::PrepareFormats(std::wstring& error)
     if (prefillFrames_ > capacityFrames / 2) {
         prefillFrames_ = capacityFrames / 2;
     }
+
+    driftController_.Init(prefillFrames_);
+    driftCorrectionPpm_.store(0.0f, std::memory_order_relaxed);
+    minRingFrames_.store(std::numeric_limits<size_t>::max(),
+                         std::memory_order_relaxed);
+    maxRingFrames_.store(0, std::memory_order_relaxed);
 
     convertScratch_.assign(
         static_cast<size_t>(renderFormat_.sampleRate) *
@@ -765,6 +782,31 @@ void Impl::PumpCapture()
         ring_.ReadableFrames() >= prefillFrames_) {
         prefilled_.store(true, std::memory_order_release);
     }
+
+    if (prefilled_.load(std::memory_order_relaxed)) {
+        AdaptClockDrift();
+    }
+}
+
+void Impl::AdaptClockDrift()
+{
+    const size_t level = ring_.ReadableFrames();
+
+    size_t minLevel = minRingFrames_.load(std::memory_order_relaxed);
+    while (level < minLevel &&
+           !minRingFrames_.compare_exchange_weak(minLevel, level,
+                                                 std::memory_order_relaxed)) {
+    }
+    size_t maxLevel = maxRingFrames_.load(std::memory_order_relaxed);
+    while (level > maxLevel &&
+           !maxRingFrames_.compare_exchange_weak(maxLevel, level,
+                                                 std::memory_order_relaxed)) {
+    }
+
+    const double factor = driftController_.Update(level);
+    converter_.SetRatioFactor(factor);
+    driftCorrectionPpm_.store(static_cast<float>((factor - 1.0) * 1.0e6),
+                              std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------

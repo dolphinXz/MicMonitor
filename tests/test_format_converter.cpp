@@ -209,6 +209,35 @@ int main()
               "24k->48k second block keeps the long-term ratio");
     }
 
+    // --- Clock-drift ratio factor -------------------------------------------
+    {
+        std::vector<float> source(1000, 0.25f);
+
+        FormatConverter faster; // consumes more source frames per output frame
+        Check(faster.Init(MakeFormat(48000, 1, SampleEncoding::Float32), 48000, 1),
+              "ratio factor converter init");
+        faster.SetRatioFactor(1.01);
+        Check(Near(faster.RatioFactor(), 1.01), "ratio factor is stored");
+        std::vector<float> destination(1200, -1.0f);
+        Check(faster.Convert(reinterpret_cast<const uint8_t*>(source.data()),
+                             source.size(), destination.data(),
+                             destination.size()) == 990,
+              "ratio factor above 1 reduces produced frames");
+
+        FormatConverter slower;
+        Check(slower.Init(MakeFormat(48000, 1, SampleEncoding::Float32), 48000, 1),
+              "ratio factor converter init 2");
+        slower.SetRatioFactor(0.99);
+        std::vector<float> destination2(1200, -1.0f);
+        Check(slower.Convert(reinterpret_cast<const uint8_t*>(source.data()),
+                             source.size(), destination2.data(),
+                             destination2.size()) == 1010,
+              "ratio factor below 1 increases produced frames");
+
+        slower.SetRatioFactor(1000.0); // out of range -> ignored
+        Check(Near(slower.RatioFactor(), 0.99), "out-of-range ratio factor is ignored");
+    }
+
     // --- Unsupported configurations -----------------------------------------
     {
         FormatConverter converter;

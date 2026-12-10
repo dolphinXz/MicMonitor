@@ -39,6 +39,9 @@ struct EngineStats {
     uint64_t underrunFrames = 0;   // silence inserted because the ring ran dry
     size_t ringFrames = 0;         // current buffered frames
     size_t ringCapacityFrames = 0;
+    size_t minRingFrames = 0;      // lowest buffered level after prefill (0 = unknown)
+    size_t maxRingFrames = 0;
+    float driftCorrectionPpm = 0.0f; // clock-drift correction currently applied
     float peakLevel = 0.0f;        // input peak before volume, 0..~1+
     int captureSampleRate = 0;
     int captureChannels = 0;
