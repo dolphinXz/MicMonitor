@@ -1,0 +1,6 @@
+#include <windows.h>
+#include "@CMAKE_CURRENT_SOURCE_DIR@/src/ui/resource.h"
+
+IDI_APP ICON "@CMAKE_CURRENT_SOURCE_DIR@/src/ui/micmonitor.ico"
+
+1 RT_MANIFEST "@CMAKE_CURRENT_SOURCE_DIR@/src/ui/app.manifest"
