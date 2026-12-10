@@ -67,6 +67,90 @@ REFERENCE_TIME MillisecondsToRefTime(int milliseconds)
     return static_cast<REFERENCE_TIME>(milliseconds) * 10000;
 }
 
+struct SharedStreamInfo {
+    bool usedAudioClient3 = false;
+    UINT32 periodFrames = 0; // engine period, 0 when unknown (fallback path)
+    UINT32 bufferFrames = 0;
+};
+
+// Opens a shared-mode, event-driven stream. Prefers IAudioClient3 low-latency
+// shared streams and falls back to IAudioClient when the interface, the period
+// query, or InitializeSharedAudioStream is unavailable for this endpoint.
+HRESULT InitializeSharedStream(IAudioClient3* client3, IAudioClient* client,
+                               DWORD streamFlags, int fallbackBufferMs,
+                               int preferredPeriodMs, const WAVEFORMATEX* mixFormat,
+                               SharedStreamInfo& info)
+{
+    info = SharedStreamInfo{};
+    if (client == nullptr || mixFormat == nullptr) {
+        return E_POINTER;
+    }
+
+    if (client3 != nullptr) {
+        UINT32 defaultPeriod = 0;
+        UINT32 fundamentalPeriod = 0;
+        UINT32 minPeriod = 0;
+        UINT32 maxPeriod = 0;
+        HRESULT hr = client3->GetSharedModeEnginePeriod(
+            mixFormat, &defaultPeriod, &fundamentalPeriod, &minPeriod, &maxPeriod);
+        if (SUCCEEDED(hr)) {
+            UINT32 period = defaultPeriod;
+            if (preferredPeriodMs > 0) {
+                UINT64 requested = static_cast<UINT64>(mixFormat->nSamplesPerSec) *
+                                   static_cast<UINT64>(preferredPeriodMs) / 1000;
+                if (requested < minPeriod) {
+                    requested = minPeriod;
+                }
+                if (requested > maxPeriod) {
+                    requested = maxPeriod;
+                }
+                if (fundamentalPeriod > 0) {
+                    requested = (requested / fundamentalPeriod) * fundamentalPeriod;
+                }
+                if (requested < minPeriod) {
+                    requested = minPeriod;
+                }
+                if (requested > 0) {
+                    period = static_cast<UINT32>(requested);
+                }
+            }
+
+            hr = client3->InitializeSharedAudioStream(streamFlags, period, mixFormat,
+                                                      nullptr);
+            if (SUCCEEDED(hr)) {
+                info.usedAudioClient3 = true;
+                info.periodFrames = period;
+
+                WAVEFORMATEX* currentFormat = nullptr;
+                UINT32 currentPeriod = 0;
+                if (SUCCEEDED(client3->GetCurrentSharedModeEnginePeriod(
+                        &currentFormat, &currentPeriod))) {
+                    if (currentFormat != nullptr) {
+                        ::CoTaskMemFree(currentFormat);
+                    }
+                    if (currentPeriod > 0) {
+                        info.periodFrames = currentPeriod;
+                    }
+                }
+                hr = client->GetBufferSize(&info.bufferFrames);
+                return hr;
+            }
+        }
+        // Fall through: the endpoint does not support the low-latency path
+        // with this format.
+    }
+
+    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags,
+                                    MillisecondsToRefTime(fallbackBufferMs), 0,
+                                    mixFormat, nullptr);
+    if (FAILED(hr)) {
+        return hr;
+    }
+    info.usedAudioClient3 = false;
+    info.periodFrames = 0;
+    return client->GetBufferSize(&info.bufferFrames);
+}
+
 bool QueryEndpointFormat(IMMDeviceEnumerator* enumerator, const std::wstring& deviceId,
                          const wchar_t* kind, AudioFormat& format,
                          std::wstring& friendlyName, std::wstring& error)
@@ -147,15 +231,17 @@ struct AudioEngine::Impl {
     // Capture-thread-owned stream state.
     ComPtr<IMMDevice> captureDevice_;
     ComPtr<IAudioClient> captureClient_;
+    ComPtr<IAudioClient3> captureClient3_;
     ComPtr<IAudioCaptureClient> captureReader_;
-    UINT32 captureBufferFrames_ = 0;
+    SharedStreamInfo captureStreamInfo_;
     float currentGain_ = 0.8f;
 
     // Render-thread-owned stream state.
     ComPtr<IMMDevice> renderDevice_;
     ComPtr<IAudioClient> renderClient_;
+    ComPtr<IAudioClient3> renderClient3_;
     ComPtr<IAudioRenderClient> renderWriter_;
-    UINT32 renderBufferFrames_ = 0;
+    SharedStreamInfo renderStreamInfo_;
 
     HANDLE captureEvent_ = nullptr;
     HANDLE renderEvent_ = nullptr;
@@ -247,6 +333,12 @@ EngineStats Impl::Stats() const
     stats.inputFormat = DescribeAudioFormat(captureFormat_);
     stats.outputFormat = DescribeAudioFormat(renderFormat_);
     stats.fatalHResult = fatalHr_.load(std::memory_order_relaxed);
+    stats.captureUsingAudioClient3 = captureStreamInfo_.usedAudioClient3;
+    stats.renderUsingAudioClient3 = renderStreamInfo_.usedAudioClient3;
+    stats.capturePeriodFrames = static_cast<int>(captureStreamInfo_.periodFrames);
+    stats.renderPeriodFrames = static_cast<int>(renderStreamInfo_.periodFrames);
+    stats.captureBufferFrames = static_cast<int>(captureStreamInfo_.bufferFrames);
+    stats.renderBufferFrames = static_cast<int>(renderStreamInfo_.bufferFrames);
     return stats;
 }
 
@@ -479,12 +571,23 @@ bool Impl::OpenCaptureStream(std::wstring& error)
         return false;
     }
 
-    hr = captureDevice_->Activate(
-        IID_IAudioClient, CLSCTX_ALL, nullptr,
-        reinterpret_cast<void**>(captureClient_.ReleaseAndGetAddressOf()));
-    if (FAILED(hr) || captureClient_ == nullptr) {
-        error = L"激活输入音频客户端失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
+    hr = E_NOINTERFACE;
+    if (config_.useLowLatency) {
+        hr = captureDevice_->Activate(
+            IID_IAudioClient3, CLSCTX_ALL, nullptr,
+            reinterpret_cast<void**>(captureClient3_.ReleaseAndGetAddressOf()));
+    }
+    if (SUCCEEDED(hr) && captureClient3_ != nullptr) {
+        captureClient_ = captureClient3_; // IAudioClient3 derives from IAudioClient
+    } else {
+        captureClient3_.Reset();
+        hr = captureDevice_->Activate(
+            IID_IAudioClient, CLSCTX_ALL, nullptr,
+            reinterpret_cast<void**>(captureClient_.ReleaseAndGetAddressOf()));
+        if (FAILED(hr) || captureClient_ == nullptr) {
+            error = L"激活输入音频客户端失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
     }
 
     WAVEFORMATEX* mixFormat = nullptr;
@@ -494,11 +597,12 @@ bool Impl::OpenCaptureStream(std::wstring& error)
         return false;
     }
 
-    hr = captureClient_->Initialize(
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        MillisecondsToRefTime(config_.captureBufferMs), 0, mixFormat, nullptr);
+    hr = InitializeSharedStream(captureClient3_.Get(), captureClient_.Get(),
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                config_.captureBufferMs, config_.preferredPeriodMs,
+                                mixFormat, captureStreamInfo_);
     ::CoTaskMemFree(mixFormat);
-    if (FAILED(hr)) {
+    if (FAILED(hr) || captureStreamInfo_.bufferFrames == 0) {
         error = L"初始化输入流失败 (" + text::DescribeHResult(hr) + L")";
         return false;
     }
@@ -514,12 +618,6 @@ bool Impl::OpenCaptureStream(std::wstring& error)
         reinterpret_cast<void**>(captureReader_.ReleaseAndGetAddressOf()));
     if (FAILED(hr) || captureReader_ == nullptr) {
         error = L"获取输入缓冲区接口失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
-    }
-
-    hr = captureClient_->GetBufferSize(&captureBufferFrames_);
-    if (FAILED(hr)) {
-        error = L"读取输入缓冲区大小失败 (" + text::DescribeHResult(hr) + L")";
         return false;
     }
 
@@ -577,6 +675,7 @@ void Impl::StopCaptureStream()
     }
     captureReader_.Reset();
     captureClient_.Reset();
+    captureClient3_.Reset();
     captureDevice_.Reset();
 }
 
@@ -689,12 +788,23 @@ bool Impl::OpenRenderStream(std::wstring& error)
         return false;
     }
 
-    hr = renderDevice_->Activate(
-        IID_IAudioClient, CLSCTX_ALL, nullptr,
-        reinterpret_cast<void**>(renderClient_.ReleaseAndGetAddressOf()));
-    if (FAILED(hr) || renderClient_ == nullptr) {
-        error = L"激活输出音频客户端失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
+    hr = E_NOINTERFACE;
+    if (config_.useLowLatency) {
+        hr = renderDevice_->Activate(
+            IID_IAudioClient3, CLSCTX_ALL, nullptr,
+            reinterpret_cast<void**>(renderClient3_.ReleaseAndGetAddressOf()));
+    }
+    if (SUCCEEDED(hr) && renderClient3_ != nullptr) {
+        renderClient_ = renderClient3_; // IAudioClient3 derives from IAudioClient
+    } else {
+        renderClient3_.Reset();
+        hr = renderDevice_->Activate(
+            IID_IAudioClient, CLSCTX_ALL, nullptr,
+            reinterpret_cast<void**>(renderClient_.ReleaseAndGetAddressOf()));
+        if (FAILED(hr) || renderClient_ == nullptr) {
+            error = L"激活输出音频客户端失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
     }
 
     WAVEFORMATEX* mixFormat = nullptr;
@@ -704,11 +814,12 @@ bool Impl::OpenRenderStream(std::wstring& error)
         return false;
     }
 
-    hr = renderClient_->Initialize(
-        AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        MillisecondsToRefTime(config_.renderBufferMs), 0, mixFormat, nullptr);
+    hr = InitializeSharedStream(renderClient3_.Get(), renderClient_.Get(),
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                config_.renderBufferMs, config_.preferredPeriodMs,
+                                mixFormat, renderStreamInfo_);
     ::CoTaskMemFree(mixFormat);
-    if (FAILED(hr)) {
+    if (FAILED(hr) || renderStreamInfo_.bufferFrames == 0) {
         error = L"初始化输出流失败 (" + text::DescribeHResult(hr) + L")";
         return false;
     }
@@ -727,11 +838,6 @@ bool Impl::OpenRenderStream(std::wstring& error)
         return false;
     }
 
-    hr = renderClient_->GetBufferSize(&renderBufferFrames_);
-    if (FAILED(hr)) {
-        error = L"读取输出缓冲区大小失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
-    }
     return true;
 }
 
@@ -797,6 +903,7 @@ void Impl::StopRenderStream()
     }
     renderWriter_.Reset();
     renderClient_.Reset();
+    renderClient3_.Reset();
     renderDevice_.Reset();
 }
 
@@ -808,10 +915,11 @@ void Impl::PumpRender()
         fatalHr_.store(hr, std::memory_order_relaxed);
         return;
     }
-    if (padding > renderBufferFrames_) {
-        padding = renderBufferFrames_;
+    const UINT32 bufferFrames = renderStreamInfo_.bufferFrames;
+    if (padding > bufferFrames) {
+        padding = bufferFrames;
     }
-    UINT32 available = renderBufferFrames_ - padding;
+    UINT32 available = bufferFrames - padding;
     if (available == 0) {
         return;
     }

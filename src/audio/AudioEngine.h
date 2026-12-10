@@ -13,9 +13,19 @@ struct EngineConfig {
 
     float volume = 0.8f;          // 0..1, clamped
 
-    // Shared-mode stream buffer durations requested from WASAPI.
+    // Shared-mode stream buffer durations requested from WASAPI when
+    // IAudioClient3 is unavailable (fallback path).
     int captureBufferMs = 20;
     int renderBufferMs = 20;
+
+    // Requested shared-mode engine period in milliseconds for IAudioClient3.
+    // 0 requests the engine default period; values are clamped to the range
+    // reported by GetSharedModeEnginePeriod.
+    int preferredPeriodMs = 0;
+
+    // When false, skips IAudioClient3 and always uses the classic
+    // IAudioClient shared-mode path (escape hatch for driver problems).
+    bool useLowLatency = true;
 
     // Render starts once this much audio sits in the ring buffer.
     int prefillMs = 40;
@@ -39,6 +49,14 @@ struct EngineStats {
     std::wstring inputFormat;      // e.g. "48000 Hz / 2ch / float32"
     std::wstring outputFormat;
     long fatalHResult = 0;         // first runtime failure, S_OK if none
+
+    // Stream mode actually negotiated with WASAPI.
+    bool captureUsingAudioClient3 = false;
+    bool renderUsingAudioClient3 = false;
+    int capturePeriodFrames = 0;   // 0 when unknown (IAudioClient fallback)
+    int renderPeriodFrames = 0;
+    int captureBufferFrames = 0;
+    int renderBufferFrames = 0;
 };
 
 // WASAPI shared-mode microphone monitoring engine.

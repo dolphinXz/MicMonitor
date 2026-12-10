@@ -73,6 +73,9 @@ struct Options {
     int outputIndex = -1;
     double seconds = 0.0;
     float volume = 0.8f;
+    int periodMs = 0;    // 0 = engine default period (IAudioClient3)
+    int prefillMs = 40;
+    bool useLowLatency = true;
     bool listOnly = false;
     bool help = false;
 };
@@ -108,8 +111,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
             options.listOnly = true;
         } else if (arg == L"--help" || arg == L"-h") {
             options.help = true;
+        } else if (arg == L"--no-low-latency") {
+            options.useLowLatency = false;
         } else if (arg == L"--in" || arg == L"--out" || arg == L"--seconds" ||
-                   arg == L"--volume") {
+                   arg == L"--volume" || arg == L"--period" || arg == L"--prefill") {
             if (i + 1 >= argc) {
                 micmonitor::log::Error("参数缺少取值: " + text::ToUtf8(arg));
                 return false;
@@ -130,6 +135,20 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
                     micmonitor::log::Error("无效的 --seconds 取值");
                     return false;
                 }
+            } else if (arg == L"--period") {
+                double period = 0.0;
+                if (!ParseNumber(value, period) || period < 0.0 || period > 1000.0) {
+                    micmonitor::log::Error("无效的 --period 取值（毫秒，0 表示引擎默认）");
+                    return false;
+                }
+                options.periodMs = static_cast<int>(period + 0.5);
+            } else if (arg == L"--prefill") {
+                double prefill = 0.0;
+                if (!ParseNumber(value, prefill) || prefill < 5.0 || prefill > 1000.0) {
+                    micmonitor::log::Error("无效的 --prefill 取值（毫秒，5..1000）");
+                    return false;
+                }
+                options.prefillMs = static_cast<int>(prefill + 0.5);
             } else { // --volume
                 double volume = 0.0;
                 if (!ParseNumber(value, volume) || volume < 0.0 || volume > 1.0) {
@@ -155,6 +174,9 @@ void PrintUsage()
         "\n选项:\n"
         "  --seconds <s>   返听时长（秒），0 表示直到按键（默认 0）\n"
         "  --volume <v>    返听音量 0..1（默认 0.8）\n"
+        "  --period <ms>   请求低延迟引擎周期（0=引擎默认，仅 IAudioClient3）\n"
+        "  --prefill <ms>  环形缓冲预填时长（默认 40）\n"
+        "  --no-low-latency  禁用 IAudioClient3，强制回退 IAudioClient\n"
         "  --list          仅列出设备\n"
         "  --help          显示帮助\n");
 }
@@ -189,6 +211,23 @@ void PrintDefault(const AudioDeviceEnumerator& enumerator, EDataFlow flow, ERole
     const DeviceInfo* device = enumerator.DefaultDevice(flow, role);
     std::printf("%-24s %s\n", title,
                 device != nullptr ? text::ToUtf8(BuildDeviceLabel(*device)).c_str() : "(无)");
+}
+
+std::string DescribeStreamMode(bool usingClient3, int periodFrames, int sampleRate,
+                               int bufferFrames)
+{
+    std::string text =
+        usingClient3 ? "IAudioClient3 低延迟" : "IAudioClient 事件驱动";
+    if (periodFrames > 0 && sampleRate > 0) {
+        char period[64];
+        std::snprintf(period, sizeof(period), "，周期 %d 帧 (%.1f ms)", periodFrames,
+                      static_cast<double>(periodFrames) * 1000.0 / sampleRate);
+        text += period;
+    }
+    if (bufferFrames > 0) {
+        text += "，设备缓冲 " + std::to_string(bufferFrames) + " 帧";
+    }
+    return text;
 }
 
 void PrintMeter(const EngineStats& stats)
@@ -239,6 +278,9 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     config.inputDeviceId = input->id;
     config.outputDeviceId = output->id;
     config.volume = options.volume;
+    config.preferredPeriodMs = options.periodMs;
+    config.prefillMs = options.prefillMs;
+    config.useLowLatency = options.useLowLatency;
 
     AudioEngine engine;
     std::wstring error;
@@ -251,8 +293,20 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     std::printf("\n返听已开启\n");
     std::printf("  输入: %s\n", text::ToUtf8(BuildDeviceLabel(*input)).c_str());
     std::printf("        格式: %s\n", text::ToUtf8(initial.inputFormat).c_str());
+    std::printf("        流模式: %s\n",
+                DescribeStreamMode(initial.captureUsingAudioClient3,
+                                   initial.capturePeriodFrames,
+                                   initial.captureSampleRate,
+                                   initial.captureBufferFrames)
+                    .c_str());
     std::printf("  输出: %s\n", text::ToUtf8(BuildDeviceLabel(*output)).c_str());
     std::printf("        格式: %s\n", text::ToUtf8(initial.outputFormat).c_str());
+    std::printf("        流模式: %s\n",
+                DescribeStreamMode(initial.renderUsingAudioClient3,
+                                   initial.renderPeriodFrames,
+                                   initial.renderSampleRate,
+                                   initial.renderBufferFrames)
+                    .c_str());
     std::printf("  音量: %.0f%%    预填: %d ms\n", options.volume * 100.0f,
                 config.prefillMs);
     std::printf("\n请佩戴耳机；使用扬声器开启返听会产生啸叫。\n");
