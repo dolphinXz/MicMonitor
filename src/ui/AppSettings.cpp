@@ -66,6 +66,7 @@ AppSettings SettingsStore::Load()
         std::clamp(ReadInt(L"prefillMs", settings.prefillMs, path.c_str()), 5, 1000);
     settings.periodMs =
         std::clamp(ReadInt(L"periodMs", settings.periodMs, path.c_str()), 0, 1000);
+    settings.exclusive = ReadInt(L"exclusive", 0, path.c_str()) != 0;
     return settings;
 }
 
@@ -81,6 +82,7 @@ void SettingsStore::Save(const AppSettings& settings)
     WriteValue(L"volumePercent", std::to_wstring(settings.volumePercent), path.c_str());
     WriteValue(L"prefillMs", std::to_wstring(settings.prefillMs), path.c_str());
     WriteValue(L"periodMs", std::to_wstring(settings.periodMs), path.c_str());
+    WriteValue(L"exclusive", settings.exclusive ? L"1" : L"0", path.c_str());
 }
 
 } // namespace micmonitor::ui

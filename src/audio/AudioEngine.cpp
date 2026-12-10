@@ -17,6 +17,7 @@
 #include <Functiondiscoverykeys_devpkey.h>
 #include <audioclient.h>
 #include <avrt.h>
+#include <mmreg.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -96,7 +97,8 @@ HRESULT InitializeSharedStream(IAudioClient3* client3, IAudioClient* client,
         HRESULT hr = client3->GetSharedModeEnginePeriod(
             mixFormat, &defaultPeriod, &fundamentalPeriod, &minPeriod, &maxPeriod);
         if (SUCCEEDED(hr)) {
-            UINT32 period = defaultPeriod;
+            // Default to the shortest period the endpoint offers.
+            UINT32 period = minPeriod > 0 ? minPeriod : defaultPeriod;
             if (preferredPeriodMs > 0) {
                 UINT64 requested = static_cast<UINT64>(mixFormat->nSamplesPerSec) *
                                    static_cast<UINT64>(preferredPeriodMs) / 1000;
@@ -153,8 +155,155 @@ HRESULT InitializeSharedStream(IAudioClient3* client3, IAudioClient* client,
     return client->GetBufferSize(&info.bufferFrames);
 }
 
+struct ExclusiveFormatChoice {
+    WAVEFORMATEX format{};
+    AudioFormat info{};
+    bool valid = false;
+};
+
+REFERENCE_TIME ChooseExclusivePeriod(IAudioClient* client, bool preferMinimum)
+{
+    REFERENCE_TIME defaultPeriod = 0;
+    REFERENCE_TIME minPeriod = 0;
+    client->GetDevicePeriod(&defaultPeriod, &minPeriod);
+    // The minimum exclusive period works for rendering on Realtek but its
+    // exclusive capture path overlaps packets, so capture prefers the default.
+    REFERENCE_TIME period = 0;
+    if (preferMinimum && minPeriod > 0) {
+        period = minPeriod;
+    } else {
+        period = defaultPeriod > 0 ? defaultPeriod : minPeriod;
+    }
+    if (period <= 0) {
+        period = 100000; // 10 ms fallback
+    }
+    return period;
+}
+
+// Opens an exclusive event-driven stream for an exact format. WASAPI requires
+// hnsBufferDuration == hnsPeriodicity in this mode; an unaligned duration is
+// retried on a fresh client with the aligned frame count from GetBufferSize().
+HRESULT ActivateExclusiveClientWithFormat(IMMDevice* device,
+                                          const WAVEFORMATEX& format,
+                                          bool preferMinimumPeriod,
+                                          ComPtr<IAudioClient>& outClient)
+{
+    outClient.Reset();
+
+    ComPtr<IAudioClient> client;
+    HRESULT hr = device->Activate(
+        IID_IAudioClient, CLSCTX_ALL, nullptr,
+        reinterpret_cast<void**>(client.ReleaseAndGetAddressOf()));
+    if (FAILED(hr) || client == nullptr) {
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+
+    const REFERENCE_TIME period =
+        ChooseExclusivePeriod(client.Get(), preferMinimumPeriod);
+    hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, period,
+                            &format, nullptr);
+    if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+        UINT32 alignedFrames = 0;
+        client->GetBufferSize(&alignedFrames);
+        if (alignedFrames == 0 || format.nSamplesPerSec == 0) {
+            return hr;
+        }
+
+        const REFERENCE_TIME aligned = static_cast<REFERENCE_TIME>(
+            (static_cast<uint64_t>(alignedFrames) * 10000000ull) /
+            format.nSamplesPerSec);
+
+        client.Reset();
+        hr = device->Activate(
+            IID_IAudioClient, CLSCTX_ALL, nullptr,
+            reinterpret_cast<void**>(client.ReleaseAndGetAddressOf()));
+        if (FAILED(hr) || client == nullptr) {
+            return FAILED(hr) ? hr : E_POINTER;
+        }
+        hr = client->Initialize(AUDCLNT_SHAREMODE_EXCLUSIVE,
+                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK, aligned,
+                                aligned, &format, nullptr);
+    }
+
+    if (FAILED(hr)) {
+        return hr;
+    }
+    outClient = client;
+    return S_OK;
+}
+
+// Tries exclusive formats in descending quality and keeps the first stream
+// that actually opens. IsFormatSupported alone is not trustworthy here: some
+// drivers report S_OK for PCM24 yet reject it during Initialize.
+HRESULT TryOpenExclusiveStream(IMMDevice* device, bool preferMinimumPeriod,
+                               ComPtr<IAudioClient>& outClient,
+                               ExclusiveFormatChoice& chosen)
+{
+    outClient.Reset();
+    chosen = ExclusiveFormatChoice{};
+
+    ComPtr<IAudioClient> probe;
+    HRESULT hr = device->Activate(
+        IID_IAudioClient, CLSCTX_ALL, nullptr,
+        reinterpret_cast<void**>(probe.ReleaseAndGetAddressOf()));
+    if (FAILED(hr) || probe == nullptr) {
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+
+    WAVEFORMATEX* mix = nullptr;
+    hr = probe->GetMixFormat(&mix);
+    if (FAILED(hr) || mix == nullptr) {
+        return FAILED(hr) ? hr : E_POINTER;
+    }
+
+    struct Candidate {
+        SampleEncoding encoding;
+        WORD tag;
+        int bits;
+    };
+    // PCM16 first: it is the format consumer drivers reliably accept in
+    // exclusive mode, and trying unsupported formats first makes startup slow.
+    const Candidate candidates[] = {
+        {SampleEncoding::Pcm16, WAVE_FORMAT_PCM, 16},
+        {SampleEncoding::Pcm24, WAVE_FORMAT_PCM, 24},
+        {SampleEncoding::Float32, WAVE_FORMAT_IEEE_FLOAT, 32},
+    };
+
+    hr = AUDCLNT_E_UNSUPPORTED_FORMAT;
+    for (const Candidate& candidate : candidates) {
+        WAVEFORMATEX format{};
+        format.wFormatTag = candidate.tag;
+        format.nChannels = mix->nChannels;
+        format.nSamplesPerSec = mix->nSamplesPerSec;
+        format.wBitsPerSample = static_cast<WORD>(candidate.bits);
+        format.nBlockAlign =
+            static_cast<WORD>(mix->nChannels * candidate.bits / 8);
+        format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+        format.cbSize = 0;
+
+        const HRESULT attempt = ActivateExclusiveClientWithFormat(
+            device, format, preferMinimumPeriod, outClient);
+        if (SUCCEEDED(attempt)) {
+            chosen.format = format;
+            chosen.info.sampleRate = static_cast<int>(format.nSamplesPerSec);
+            chosen.info.channels = static_cast<int>(format.nChannels);
+            chosen.info.encoding = candidate.encoding;
+            chosen.info.bitsPerSample = candidate.bits;
+            chosen.valid = true;
+            ::CoTaskMemFree(mix);
+            return S_OK;
+        }
+        hr = attempt;
+    }
+
+    ::CoTaskMemFree(mix);
+    return hr;
+}
+
 bool QueryEndpointFormat(IMMDeviceEnumerator* enumerator, const std::wstring& deviceId,
-                         const wchar_t* kind, AudioFormat& format,
+                         const wchar_t* kind, bool exclusive,
+                         bool preferMinimumPeriod, AudioFormat& format,
                          std::wstring& friendlyName, std::wstring& error)
 {
     friendlyName.clear();
@@ -170,6 +319,21 @@ bool QueryEndpointFormat(IMMDeviceEnumerator* enumerator, const std::wstring& de
     ComPtr<IPropertyStore> properties;
     if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties)) && properties != nullptr) {
         friendlyName = ReadStringProperty(properties.Get(), PKEY_Device_FriendlyName);
+    }
+
+    if (exclusive) {
+        ExclusiveFormatChoice choice;
+        ComPtr<IAudioClient> probeStream;
+        const HRESULT exclusiveHr = TryOpenExclusiveStream(
+            device.Get(), preferMinimumPeriod, probeStream, choice);
+        if (FAILED(exclusiveHr) || probeStream == nullptr) {
+            error = (friendlyName.empty() ? deviceId : friendlyName) +
+                    L": 独占模式不可用 (" +
+                    text::DescribeHResult(exclusiveHr) + L")";
+            return false;
+        }
+        format = choice.info;
+        return true;
     }
 
     ComPtr<IAudioClient> client;
@@ -204,6 +368,8 @@ bool QueryEndpointFormat(IMMDeviceEnumerator* enumerator, const std::wstring& de
 
 struct AudioEngine::Impl {
     EngineConfig config_;
+    bool captureExclusive_ = false;
+    bool renderExclusive_ = false;
     AudioFormat captureFormat_{};
     AudioFormat renderFormat_{};
     std::wstring inputName_;
@@ -222,6 +388,7 @@ struct AudioEngine::Impl {
 
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> prefilled_{false};
+    std::atomic<bool> renderOpened_{false};
     std::atomic<bool> running_{false};
     std::atomic<long> fatalHr_{S_OK};
     std::atomic<float> targetVolume_{0.8f};
@@ -230,6 +397,17 @@ struct AudioEngine::Impl {
     std::atomic<uint64_t> renderedFrames_{0};
     std::atomic<uint64_t> droppedFrames_{0};
     std::atomic<uint64_t> underrunFrames_{0};
+    std::atomic<uint64_t> trimmedFrames_{0};
+    std::atomic<uint64_t> capturePackets_{0};
+    std::atomic<uint32_t> maxCapturePacketFrames_{0};
+    std::atomic<uint64_t> captureFirstPosition_{0};
+    std::atomic<uint64_t> captureLastPosition_{0};
+    std::atomic<uint64_t> captureFirstQpc_{0};
+    std::atomic<uint64_t> captureLastQpc_{0};
+    std::atomic<bool> captureHasFirst_{false};
+    std::atomic<uint64_t> renderPumpCalls_{0};
+    std::atomic<uint32_t> renderLastPadding_{0};
+    std::atomic<uint32_t> renderMaxAvailable_{0};
     std::atomic<size_t> minRingFrames_{0};
     std::atomic<size_t> maxRingFrames_{0};
     std::atomic<float> driftCorrectionPpm_{0.0f};
@@ -266,6 +444,7 @@ struct AudioEngine::Impl {
     void RenderMain();
     void PumpCapture();
     void AdaptClockDrift();
+    void TrimRingToTarget();
     void PumpRender();
     void StopCaptureStream();
     void StopRenderStream();
@@ -328,6 +507,23 @@ EngineStats Impl::Stats() const
     stats.renderedFrames = renderedFrames_.load(std::memory_order_relaxed);
     stats.droppedFrames = droppedFrames_.load(std::memory_order_relaxed);
     stats.underrunFrames = underrunFrames_.load(std::memory_order_relaxed);
+    stats.trimmedFrames = trimmedFrames_.load(std::memory_order_relaxed);
+    stats.capturePackets = capturePackets_.load(std::memory_order_relaxed);
+    stats.maxCapturePacketFrames =
+        static_cast<int>(maxCapturePacketFrames_.load(std::memory_order_relaxed));
+    stats.captureFirstPosition =
+        captureFirstPosition_.load(std::memory_order_relaxed);
+    stats.captureLastPosition =
+        captureLastPosition_.load(std::memory_order_relaxed);
+    stats.captureFirstQpc = captureFirstQpc_.load(std::memory_order_relaxed);
+    stats.captureLastQpc = captureLastQpc_.load(std::memory_order_relaxed);
+    stats.renderPumpCalls = renderPumpCalls_.load(std::memory_order_relaxed);
+    stats.renderLastPadding =
+        static_cast<int>(renderLastPadding_.load(std::memory_order_relaxed));
+    stats.renderMaxAvailable =
+        static_cast<int>(renderMaxAvailable_.load(std::memory_order_relaxed));
+    stats.captureExclusive = captureExclusive_;
+    stats.renderExclusive = renderExclusive_;
     stats.ringFrames = ring_.ReadableFrames();
     stats.ringCapacityFrames = ring_.CapacityFrames();
     const size_t minRing = minRingFrames_.load(std::memory_order_relaxed);
@@ -373,9 +569,12 @@ bool Impl::Start(const EngineConfig& config, std::wstring& error)
         volume = 1.0f;
     }
     config_.volume = volume;
+    captureExclusive_ = config_.exclusiveCapture;
+    renderExclusive_ = config_.exclusiveRender;
 
     stopRequested_.store(false);
     prefilled_.store(false);
+    renderOpened_.store(false);
     running_.store(false);
     fatalHr_.store(S_OK);
     peak_.store(0.0f);
@@ -383,6 +582,17 @@ bool Impl::Start(const EngineConfig& config, std::wstring& error)
     renderedFrames_.store(0);
     droppedFrames_.store(0);
     underrunFrames_.store(0);
+    trimmedFrames_.store(0);
+    capturePackets_.store(0);
+    maxCapturePacketFrames_.store(0);
+    captureFirstPosition_.store(0);
+    captureLastPosition_.store(0);
+    captureFirstQpc_.store(0);
+    captureLastQpc_.store(0);
+    captureHasFirst_.store(false);
+    renderPumpCalls_.store(0);
+    renderLastPadding_.store(0);
+    renderMaxAvailable_.store(0);
     targetVolume_.store(volume, std::memory_order_relaxed);
     currentGain_ = volume;
 
@@ -503,10 +713,12 @@ bool Impl::PrepareFormats(std::wstring& error)
     }
 
     if (!QueryEndpointFormat(enumerator.Get(), config_.inputDeviceId, L"输入",
+                             captureExclusive_, /*preferMinimumPeriod=*/false,
                              captureFormat_, inputName_, error)) {
         return false;
     }
     if (!QueryEndpointFormat(enumerator.Get(), config_.outputDeviceId, L"输出",
+                             renderExclusive_, /*preferMinimumPeriod=*/true,
                              renderFormat_, outputName_, error)) {
         return false;
     }
@@ -588,40 +800,60 @@ bool Impl::OpenCaptureStream(std::wstring& error)
         return false;
     }
 
-    hr = E_NOINTERFACE;
-    if (config_.useLowLatency) {
-        hr = captureDevice_->Activate(
-            IID_IAudioClient3, CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(captureClient3_.ReleaseAndGetAddressOf()));
-    }
-    if (SUCCEEDED(hr) && captureClient3_ != nullptr) {
-        captureClient_ = captureClient3_; // IAudioClient3 derives from IAudioClient
-    } else {
-        captureClient3_.Reset();
-        hr = captureDevice_->Activate(
-            IID_IAudioClient, CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(captureClient_.ReleaseAndGetAddressOf()));
+    if (captureExclusive_) {
+        ExclusiveFormatChoice choice;
+        hr = TryOpenExclusiveStream(captureDevice_.Get(),
+                                    /*preferMinimumPeriod=*/false,
+                                    captureClient_, choice);
         if (FAILED(hr) || captureClient_ == nullptr) {
-            error = L"激活输入音频客户端失败 (" + text::DescribeHResult(hr) + L")";
+            error = L"初始化输入独占流失败 (" + text::DescribeHResult(hr) + L")";
             return false;
         }
-    }
+        UINT32 bufferFrames = 0;
+        hr = captureClient_->GetBufferSize(&bufferFrames);
+        if (FAILED(hr) || bufferFrames == 0) {
+            error = L"读取输入独占缓冲大小失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
+        captureStreamInfo_.usedAudioClient3 = false;
+        captureStreamInfo_.periodFrames = bufferFrames; // period == buffer here
+        captureStreamInfo_.bufferFrames = bufferFrames;
+    } else {
+        hr = E_NOINTERFACE;
+        if (config_.useLowLatency) {
+            hr = captureDevice_->Activate(
+                IID_IAudioClient3, CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(captureClient3_.ReleaseAndGetAddressOf()));
+        }
+        if (SUCCEEDED(hr) && captureClient3_ != nullptr) {
+            captureClient_ = captureClient3_; // IAudioClient3 derives from IAudioClient
+        } else {
+            captureClient3_.Reset();
+            hr = captureDevice_->Activate(
+                IID_IAudioClient, CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(captureClient_.ReleaseAndGetAddressOf()));
+            if (FAILED(hr) || captureClient_ == nullptr) {
+                error = L"激活输入音频客户端失败 (" + text::DescribeHResult(hr) + L")";
+                return false;
+            }
+        }
 
-    WAVEFORMATEX* mixFormat = nullptr;
-    hr = captureClient_->GetMixFormat(&mixFormat);
-    if (FAILED(hr) || mixFormat == nullptr) {
-        error = L"读取输入混音格式失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
-    }
+        WAVEFORMATEX* mixFormat = nullptr;
+        hr = captureClient_->GetMixFormat(&mixFormat);
+        if (FAILED(hr) || mixFormat == nullptr) {
+            error = L"读取输入混音格式失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
 
-    hr = InitializeSharedStream(captureClient3_.Get(), captureClient_.Get(),
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                config_.captureBufferMs, config_.preferredPeriodMs,
-                                mixFormat, captureStreamInfo_);
-    ::CoTaskMemFree(mixFormat);
-    if (FAILED(hr) || captureStreamInfo_.bufferFrames == 0) {
-        error = L"初始化输入流失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
+        hr = InitializeSharedStream(captureClient3_.Get(), captureClient_.Get(),
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    config_.captureBufferMs, config_.preferredPeriodMs,
+                                    mixFormat, captureStreamInfo_);
+        ::CoTaskMemFree(mixFormat);
+        if (FAILED(hr) || captureStreamInfo_.bufferFrames == 0) {
+            error = L"初始化输入流失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
     }
 
     hr = captureClient_->SetEventHandle(captureEvent_);
@@ -636,6 +868,19 @@ bool Impl::OpenCaptureStream(std::wstring& error)
     if (FAILED(hr) || captureReader_ == nullptr) {
         error = L"获取输入缓冲区接口失败 (" + text::DescribeHResult(hr) + L")";
         return false;
+    }
+
+    if (captureExclusive_ && renderExclusive_) {
+        // Exclusive full-duplex: some drivers reject the second endpoint while
+        // the first is already running. Open both streams, then start capture;
+        // the render thread starts later once prefill is reached.
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!renderOpened_.load(std::memory_order_acquire) &&
+               !stopRequested_.load(std::memory_order_relaxed) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     hr = captureClient_->Start();
@@ -709,10 +954,30 @@ void Impl::PumpCapture()
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
-        hr = captureReader_->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+        UINT64 devicePosition = 0;
+        UINT64 qpcPosition = 0;
+        hr = captureReader_->GetBuffer(&data, &frames, &flags, &devicePosition,
+                                       &qpcPosition);
         if (FAILED(hr)) {
             fatalHr_.store(hr, std::memory_order_relaxed);
             return;
+        }
+
+        if (!captureHasFirst_.load(std::memory_order_relaxed)) {
+            captureFirstPosition_.store(devicePosition, std::memory_order_relaxed);
+            captureFirstQpc_.store(qpcPosition, std::memory_order_relaxed);
+            captureHasFirst_.store(true, std::memory_order_release);
+        }
+        captureLastPosition_.store(devicePosition + frames,
+                                   std::memory_order_relaxed);
+        captureLastQpc_.store(qpcPosition, std::memory_order_relaxed);
+
+        capturePackets_.fetch_add(1, std::memory_order_relaxed);
+        uint32_t previousMax =
+            maxCapturePacketFrames_.load(std::memory_order_relaxed);
+        while (frames > previousMax &&
+               !maxCapturePacketFrames_.compare_exchange_weak(
+                   previousMax, frames, std::memory_order_relaxed)) {
         }
 
         size_t converted = 0;
@@ -830,40 +1095,61 @@ bool Impl::OpenRenderStream(std::wstring& error)
         return false;
     }
 
-    hr = E_NOINTERFACE;
-    if (config_.useLowLatency) {
-        hr = renderDevice_->Activate(
-            IID_IAudioClient3, CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(renderClient3_.ReleaseAndGetAddressOf()));
-    }
-    if (SUCCEEDED(hr) && renderClient3_ != nullptr) {
-        renderClient_ = renderClient3_; // IAudioClient3 derives from IAudioClient
-    } else {
-        renderClient3_.Reset();
-        hr = renderDevice_->Activate(
-            IID_IAudioClient, CLSCTX_ALL, nullptr,
-            reinterpret_cast<void**>(renderClient_.ReleaseAndGetAddressOf()));
+    if (renderExclusive_) {
+        ExclusiveFormatChoice choice;
+        hr = TryOpenExclusiveStream(renderDevice_.Get(),
+                                    /*preferMinimumPeriod=*/true, renderClient_,
+                                    choice);
         if (FAILED(hr) || renderClient_ == nullptr) {
-            error = L"激活输出音频客户端失败 (" + text::DescribeHResult(hr) + L")";
+            error = L"初始化输出独占流失败 (" + text::DescribeHResult(hr) + L")";
             return false;
         }
-    }
+        UINT32 bufferFrames = 0;
+        hr = renderClient_->GetBufferSize(&bufferFrames);
+        if (FAILED(hr) || bufferFrames == 0) {
+            error = L"读取输出独占缓冲大小失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
+        renderStreamInfo_.usedAudioClient3 = false;
+        renderStreamInfo_.periodFrames = bufferFrames;
+        renderStreamInfo_.bufferFrames = bufferFrames;
+    } else {
+        hr = E_NOINTERFACE;
+        if (config_.useLowLatency) {
+            hr = renderDevice_->Activate(
+                IID_IAudioClient3, CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(renderClient3_.ReleaseAndGetAddressOf()));
+        }
+        if (SUCCEEDED(hr) && renderClient3_ != nullptr) {
+            renderClient_ = renderClient3_; // IAudioClient3 derives from IAudioClient
+        } else {
+            renderClient3_.Reset();
+            hr = renderDevice_->Activate(
+                IID_IAudioClient, CLSCTX_ALL, nullptr,
+                reinterpret_cast<void**>(renderClient_.ReleaseAndGetAddressOf()));
+            if (FAILED(hr) || renderClient_ == nullptr) {
+                error = L"激活输出音频客户端失败 (" + text::DescribeHResult(hr) + L")";
+                return false;
+            }
+        }
 
-    WAVEFORMATEX* mixFormat = nullptr;
-    hr = renderClient_->GetMixFormat(&mixFormat);
-    if (FAILED(hr) || mixFormat == nullptr) {
-        error = L"读取输出混音格式失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
-    }
+        WAVEFORMATEX* mixFormat = nullptr;
+        hr = renderClient_->GetMixFormat(&mixFormat);
+        if (FAILED(hr) || mixFormat == nullptr) {
+            error = L"读取输出混音格式失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
 
-    hr = InitializeSharedStream(renderClient3_.Get(), renderClient_.Get(),
-                                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                                config_.renderBufferMs, config_.preferredPeriodMs,
-                                mixFormat, renderStreamInfo_);
-    ::CoTaskMemFree(mixFormat);
-    if (FAILED(hr) || renderStreamInfo_.bufferFrames == 0) {
-        error = L"初始化输出流失败 (" + text::DescribeHResult(hr) + L")";
-        return false;
+        hr = InitializeSharedStream(renderClient3_.Get(), renderClient_.Get(),
+                                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                    config_.renderBufferMs,
+                                    config_.preferredPeriodMs, mixFormat,
+                                    renderStreamInfo_);
+        ::CoTaskMemFree(mixFormat);
+        if (FAILED(hr) || renderStreamInfo_.bufferFrames == 0) {
+            error = L"初始化输出流失败 (" + text::DescribeHResult(hr) + L")";
+            return false;
+        }
     }
 
     hr = renderClient_->SetEventHandle(renderEvent_);
@@ -899,6 +1185,9 @@ void Impl::RenderMain()
         // error populated by OpenRenderStream
     }
 
+    // Unblock the capture thread even when opening failed; the control thread
+    // will surface the error and abort.
+    renderOpened_.store(true, std::memory_order_release);
     renderReady_.set_value(error);
     if (error.empty()) {
         // Wait until the capture path has banked enough audio, otherwise the
@@ -917,6 +1206,12 @@ void Impl::RenderMain()
             if (FAILED(startResult)) {
                 fatalHr_.store(startResult, std::memory_order_relaxed);
             } else {
+                // Cold-start latency: the capture side keeps filling while the
+                // render stream spins up. Drop the excess once so the perceived
+                // latency starts at the configured target instead of drifting
+                // down over minutes.
+                TrimRingToTarget();
+
                 while (!stopRequested_.load(std::memory_order_relaxed) &&
                        SUCCEEDED(fatalHr_.load(std::memory_order_relaxed))) {
                     const DWORD waitResult =
@@ -949,21 +1244,54 @@ void Impl::StopRenderStream()
     renderDevice_.Reset();
 }
 
+void Impl::TrimRingToTarget()
+{
+    size_t level = ring_.ReadableFrames();
+    if (level <= prefillFrames_) {
+        return;
+    }
+
+    size_t excess = level - prefillFrames_;
+    while (excess > 0) {
+        const size_t chunk = std::min(excess, renderScratchFrames_);
+        const size_t popped = ring_.Pop(renderScratch_.data(), chunk);
+        if (popped == 0) {
+            break;
+        }
+        excess -= popped;
+        trimmedFrames_.fetch_add(popped, std::memory_order_relaxed);
+    }
+}
+
 void Impl::PumpRender()
 {
+    renderPumpCalls_.fetch_add(1, std::memory_order_relaxed);
+
     UINT32 padding = 0;
     HRESULT hr = renderClient_->GetCurrentPadding(&padding);
     if (FAILED(hr)) {
         fatalHr_.store(hr, std::memory_order_relaxed);
         return;
     }
+    renderLastPadding_.store(padding, std::memory_order_relaxed);
     const UINT32 bufferFrames = renderStreamInfo_.bufferFrames;
     if (padding > bufferFrames) {
         padding = bufferFrames;
     }
     UINT32 available = bufferFrames - padding;
+    if (renderExclusive_ && available == 0) {
+        // Exclusive-mode drivers commonly report the whole buffer as padding
+        // even though it is writable once per event. Fill the full buffer.
+        available = bufferFrames;
+    }
     if (available == 0) {
         return;
+    }
+    uint32_t maxAvailable =
+        renderMaxAvailable_.load(std::memory_order_relaxed);
+    while (available > maxAvailable &&
+           !renderMaxAvailable_.compare_exchange_weak(
+               maxAvailable, available, std::memory_order_relaxed)) {
     }
     if (available > renderScratchFrames_) {
         available = static_cast<UINT32>(renderScratchFrames_);

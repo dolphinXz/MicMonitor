@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(MicMonitor
-    VERSION 1.0.0
+    VERSION 1.1.0
     DESCRIPTION "Ultra low latency microphone monitoring for Windows"
     LANGUAGES CXX)
 
@@ -77,6 +77,14 @@ target_link_libraries(micmonitor_cli PRIVATE micmonitor_core)
 
 if(MINGW)
     target_link_options(micmonitor_cli PRIVATE -municode -static)
+endif()
+
+# Developer probe: prints device/shared/exclusive period limits per endpoint.
+add_executable(wasapi_probe tools/wasapi_probe.cpp)
+target_link_libraries(wasapi_probe PRIVATE ole32 uuid)
+
+if(MINGW)
+    target_link_options(wasapi_probe PRIVATE -municode -static)
 endif()
 
 # ---------------------------------------------------------------------------

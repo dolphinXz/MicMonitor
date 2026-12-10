@@ -62,6 +62,7 @@ private:
 
     std::wstring ReadControlText(HWND control) const;
     int ReadIntControl(HWND control, int fallback) const;
+    bool ExclusiveChecked() const;
 
     HINSTANCE instance_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -95,6 +96,8 @@ private:
     HWND prefillEdit_ = nullptr;
     HWND periodLabel_ = nullptr;
     HWND periodEdit_ = nullptr;
+    HWND exclusiveCheck_ = nullptr;
+    HWND exclusiveHint_ = nullptr;
     HWND levelLabel_ = nullptr;
     HWND levelBar_ = nullptr;
     HWND statusLabel_ = nullptr;

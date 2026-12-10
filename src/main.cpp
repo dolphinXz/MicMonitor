@@ -78,7 +78,10 @@ struct Options {
     float volume = 0.8f;
     int periodMs = 0;    // 0 = engine default period (IAudioClient3)
     int prefillMs = 40;
+    bool prefillProvided = false;
     bool useLowLatency = true;
+    bool exclusiveCapture = false;
+    bool exclusiveRender = false;
     bool listOnly = false;
     bool help = false;
 };
@@ -116,6 +119,12 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
             options.help = true;
         } else if (arg == L"--no-low-latency") {
             options.useLowLatency = false;
+        } else if (arg == L"--exclusive") {
+            options.exclusiveRender = true;
+        } else if (arg == L"--exclusive-capture") {
+            options.exclusiveCapture = true;
+        } else if (arg == L"--exclusive-render") {
+            options.exclusiveRender = true;
         } else if (arg == L"--in" || arg == L"--out" || arg == L"--seconds" ||
                    arg == L"--volume" || arg == L"--period" || arg == L"--prefill") {
             if (i + 1 >= argc) {
@@ -152,6 +161,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options)
                     return false;
                 }
                 options.prefillMs = static_cast<int>(prefill + 0.5);
+                options.prefillProvided = true;
             } else { // --volume
                 double volume = 0.0;
                 if (!ParseNumber(value, volume) || volume < 0.0 || volume > 1.0) {
@@ -178,8 +188,10 @@ void PrintUsage()
         "  --seconds <s>   返听时长（秒），0 表示直到按键（默认 0）\n"
         "  --volume <v>    返听音量 0..1（默认 0.8）\n"
         "  --period <ms>   请求低延迟引擎周期（0=引擎默认，仅 IAudioClient3）\n"
-        "  --prefill <ms>  环形缓冲预填时长（默认 40）\n"
+        "  --prefill <ms>  环形缓冲预填时长（默认 40；独占模式默认 10）\n"
         "  --no-low-latency  禁用 IAudioClient3，强制回退 IAudioClient\n"
+        "  --exclusive     独占输出（最低延迟；其他应用将无法用该耳机发声）\n"
+        "  --exclusive-capture  实验性：独占采集（部分驱动会自动重采样导致异常）\n"
         "  --list          仅列出设备\n"
         "  --help          显示帮助\n");
 }
@@ -216,11 +228,12 @@ void PrintDefault(const AudioDeviceEnumerator& enumerator, EDataFlow flow, ERole
                 device != nullptr ? text::ToUtf8(BuildDeviceLabel(*device)).c_str() : "(无)");
 }
 
-std::string DescribeStreamMode(bool usingClient3, int periodFrames, int sampleRate,
-                               int bufferFrames)
+std::string DescribeStreamMode(bool exclusive, bool usingClient3, int periodFrames,
+                               int sampleRate, int bufferFrames)
 {
     std::string text =
-        usingClient3 ? "IAudioClient3 低延迟" : "IAudioClient 事件驱动";
+        exclusive ? "独占模式"
+                  : (usingClient3 ? "IAudioClient3 低延迟" : "IAudioClient 事件驱动");
     if (periodFrames > 0 && sampleRate > 0) {
         char period[64];
         std::snprintf(period, sizeof(period), "，周期 %d 帧 (%.1f ms)", periodFrames,
@@ -282,22 +295,33 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     config.outputDeviceId = output->id;
     config.volume = options.volume;
     config.preferredPeriodMs = options.periodMs;
-    config.prefillMs = options.prefillMs;
+    const bool anyExclusive =
+        options.exclusiveCapture || options.exclusiveRender;
+    // Exclusive output: 15 ms prefill was the lowest zero-underrun target in
+    // 60 s tests; 10 ms occasionally inserts a few frames of silence.
+    config.prefillMs = options.prefillProvided
+                           ? options.prefillMs
+                           : (anyExclusive ? 15 : options.prefillMs);
     config.useLowLatency = options.useLowLatency;
+    config.exclusiveCapture = options.exclusiveCapture;
+    config.exclusiveRender = options.exclusiveRender;
 
     AudioEngine engine;
     std::wstring error;
+    const auto startBegin = std::chrono::steady_clock::now();
     if (!engine.Start(config, error)) {
         micmonitor::log::Error("启动返听失败: " + text::ToUtf8(error));
         return 1;
     }
+    const auto startEnd = std::chrono::steady_clock::now();
 
     const EngineStats initial = engine.GetStats();
     std::printf("\n返听已开启\n");
     std::printf("  输入: %s\n", text::ToUtf8(BuildDeviceLabel(*input)).c_str());
     std::printf("        格式: %s\n", text::ToUtf8(initial.inputFormat).c_str());
     std::printf("        流模式: %s\n",
-                DescribeStreamMode(initial.captureUsingAudioClient3,
+                DescribeStreamMode(initial.captureExclusive,
+                                   initial.captureUsingAudioClient3,
                                    initial.capturePeriodFrames,
                                    initial.captureSampleRate,
                                    initial.captureBufferFrames)
@@ -305,7 +329,8 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     std::printf("  输出: %s\n", text::ToUtf8(BuildDeviceLabel(*output)).c_str());
     std::printf("        格式: %s\n", text::ToUtf8(initial.outputFormat).c_str());
     std::printf("        流模式: %s\n",
-                DescribeStreamMode(initial.renderUsingAudioClient3,
+                DescribeStreamMode(initial.renderExclusive,
+                                   initial.renderUsingAudioClient3,
                                    initial.renderPeriodFrames,
                                    initial.renderSampleRate,
                                    initial.renderBufferFrames)
@@ -407,8 +432,10 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     }
 
     std::printf("\n");
+    const auto loopEnd = std::chrono::steady_clock::now();
     deviceChanges.Stop();
     engine.Stop();
+    const auto stopEnd = std::chrono::steady_clock::now();
     ::SetConsoleCtrlHandler(ConsoleCtrlHandler, FALSE);
 
     stats = engine.GetStats();
@@ -416,9 +443,25 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
     std::printf("  采集: %llu 帧    渲染: %llu 帧\n",
                 static_cast<unsigned long long>(stats.capturedFrames),
                 static_cast<unsigned long long>(stats.renderedFrames));
-    std::printf("  欠载: %llu 帧    丢弃: %llu 帧\n",
+    std::printf("  欠载: %llu 帧    丢弃: %llu 帧    启动裁剪: %llu 帧\n",
                 static_cast<unsigned long long>(stats.underrunFrames),
-                static_cast<unsigned long long>(stats.droppedFrames));
+                static_cast<unsigned long long>(stats.droppedFrames),
+                static_cast<unsigned long long>(stats.trimmedFrames));
+    std::printf("  采集包: %llu 个    最大包: %d 帧\n",
+                static_cast<unsigned long long>(stats.capturePackets),
+                stats.maxCapturePacketFrames);
+    if (stats.captureLastQpc > stats.captureFirstQpc &&
+        stats.captureLastPosition > stats.captureFirstPosition) {
+        const double hz =
+            static_cast<double>(stats.captureLastPosition -
+                                stats.captureFirstPosition) *
+            1.0e7 / static_cast<double>(stats.captureLastQpc -
+                                        stats.captureFirstQpc);
+        std::printf("  采集时钟: %.1f Hz（设备位置/QPC，跨度 %.2f s）\n", hz,
+                    static_cast<double>(stats.captureLastQpc -
+                                        stats.captureFirstQpc) /
+                        1.0e7);
+    }
     if (stats.renderSampleRate > 0 && stats.minRingFrames > 0) {
         const double minMs = static_cast<double>(stats.minRingFrames) * 1000.0 /
                              stats.renderSampleRate;
@@ -427,6 +470,15 @@ int RunMonitor(const std::vector<const DeviceInfo*>& inputs,
         std::printf("  环形水位: %.1f - %.1f ms    时钟校正: %+.0f ppm\n", minMs,
                     maxMs, static_cast<double>(stats.driftCorrectionPpm));
     }
+    const auto elapsedMs = [](auto from, auto to) {
+        return std::chrono::duration<double, std::milli>(to - from).count();
+    };
+    std::printf("  渲染泵: %llu 次    最后 padding: %d 帧    最大可写: %d 帧\n",
+                static_cast<unsigned long long>(stats.renderPumpCalls),
+                stats.renderLastPadding, stats.renderMaxAvailable);
+    std::printf("  启动耗时: %.0f ms    会话: %.0f ms    停止耗时: %.0f ms\n",
+                elapsedMs(startBegin, startEnd), elapsedMs(startEnd, loopEnd),
+                elapsedMs(loopEnd, stopEnd));
     if (deviceLost) {
         return 1;
     }

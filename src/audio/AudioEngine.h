@@ -27,6 +27,21 @@ struct EngineConfig {
     // IAudioClient shared-mode path (escape hatch for driver problems).
     bool useLowLatency = true;
 
+    // Opt-in WASAPI exclusive mode: lowest possible device buffering, but
+    // while active other applications cannot play to / record from the chosen
+    // endpoints. Off by default; the shared-mode guarantee is the norm.
+    // Capture and render can be enabled separately: some codecs refuse one
+    // exclusive endpoint while the other one is in use.
+    bool exclusiveCapture = false;
+    bool exclusiveRender = false;
+
+    // Convenience: enable exclusive mode on both endpoints.
+    void SetExclusive(bool enabled) noexcept
+    {
+        exclusiveCapture = enabled;
+        exclusiveRender = enabled;
+    }
+
     // Render starts once this much audio sits in the ring buffer.
     int prefillMs = 40;
 };
@@ -37,6 +52,17 @@ struct EngineStats {
     uint64_t renderedFrames = 0;   // frames delivered to the render endpoint
     uint64_t droppedFrames = 0;    // frames lost because the ring was full
     uint64_t underrunFrames = 0;   // silence inserted because the ring ran dry
+    uint64_t trimmedFrames = 0;    // excess frames discarded right after start
+    uint64_t capturePackets = 0;   // number of capture packets processed
+    int maxCapturePacketFrames = 0;
+    // First/last capture device position and QPC (100 ns) for clock diagnosis.
+    uint64_t captureFirstPosition = 0;
+    uint64_t captureLastPosition = 0;
+    uint64_t captureFirstQpc = 0;
+    uint64_t captureLastQpc = 0;
+    uint64_t renderPumpCalls = 0;
+    int renderLastPadding = 0;
+    int renderMaxAvailable = 0;
     size_t ringFrames = 0;         // current buffered frames
     size_t ringCapacityFrames = 0;
     size_t minRingFrames = 0;      // lowest buffered level after prefill (0 = unknown)
@@ -54,6 +80,8 @@ struct EngineStats {
     long fatalHResult = 0;         // first runtime failure, S_OK if none
 
     // Stream mode actually negotiated with WASAPI.
+    bool captureExclusive = false;
+    bool renderExclusive = false;
     bool captureUsingAudioClient3 = false;
     bool renderUsingAudioClient3 = false;
     int capturePeriodFrames = 0;   // 0 when unknown (IAudioClient fallback)

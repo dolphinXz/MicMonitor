@@ -23,7 +23,7 @@ constexpr UINT kTimerId = 1;
 constexpr UINT kTrayCallback = WM_APP + 1;
 constexpr UINT kTrayIconId = 1;
 constexpr int kBaseWidth = 640;
-constexpr int kBaseHeight = 320;
+constexpr int kBaseHeight = 344;
 
 enum ControlId : int {
     IDC_INPUT_LABEL = 1001,
@@ -38,6 +38,8 @@ enum ControlId : int {
     IDC_PREFILL_EDIT,
     IDC_PERIOD_LABEL,
     IDC_PERIOD_EDIT,
+    IDC_EXCLUSIVE_CHECK,
+    IDC_EXCLUSIVE_HINT,
     IDC_LEVEL_LABEL,
     IDC_LEVEL,
     IDC_STATUS,
@@ -259,6 +261,21 @@ LRESULT MainWindow::HandleMessage(UINT message, WPARAM wParam, LPARAM lParam)
                 RefreshDeviceLists();
             }
             break;
+        case IDC_EXCLUSIVE_CHECK:
+            if (HIWORD(wParam) == BN_CLICKED) {
+                if (ExclusiveChecked()) {
+                    // Exclusive buffering is ~3 ms; a large shared-mode prefill
+                    // would defeat the purpose. 15 ms was the lowest prefill
+                    // with zero underruns in 60 s tests.
+                    const int prefill =
+                        ReadIntControl(prefillEdit_, settings_.prefillMs);
+                    if (prefill > 15) {
+                        SetWindowTextW(prefillEdit_, L"15");
+                    }
+                }
+                UpdateUiState();
+            }
+            break;
         case IDC_QUIT:
         case IDM_TRAY_EXIT:
             exiting_ = true;
@@ -387,6 +404,11 @@ bool MainWindow::CreateControls()
     periodEdit_ = create(L"EDIT", L"0",
                          ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP, IDC_PERIOD_EDIT);
 
+    exclusiveCheck_ = create(L"BUTTON", L"独占输出（最低延迟）",
+                             BS_AUTOCHECKBOX | WS_TABSTOP, IDC_EXCLUSIVE_CHECK);
+    exclusiveHint_ = create(L"STATIC", L"开启后其他应用将无法用该耳机发声（采集仍共享）",
+                            SS_LEFT | SS_NOPREFIX, IDC_EXCLUSIVE_HINT);
+
     levelLabel_ = create(L"STATIC", L"输入电平:", SS_LEFT | SS_NOPREFIX, IDC_LEVEL_LABEL);
     levelBar_ = create(PROGRESS_CLASSW, L"", PBS_SMOOTH, IDC_LEVEL);
     statusLabel_ = create(L"STATIC", L"已停止", SS_LEFT | SS_NOPREFIX, IDC_STATUS);
@@ -402,7 +424,8 @@ bool MainWindow::CreateControls()
     if (inputLabel_ == nullptr || inputCombo_ == nullptr || outputCombo_ == nullptr ||
         refreshButton_ == nullptr || volumeSlider_ == nullptr ||
         volumeValueLabel_ == nullptr || prefillEdit_ == nullptr ||
-        periodEdit_ == nullptr || levelBar_ == nullptr || statusLabel_ == nullptr ||
+        periodEdit_ == nullptr || exclusiveCheck_ == nullptr ||
+        levelBar_ == nullptr || statusLabel_ == nullptr ||
         startButton_ == nullptr || stopButton_ == nullptr || quitButton_ == nullptr) {
         return false;
     }
@@ -456,24 +479,30 @@ void MainWindow::Layout()
     ::MoveWindow(periodLabel_, Scale(436), row3 + Scale(6), Scale(68), rowHeight, TRUE);
     ::MoveWindow(periodEdit_, Scale(506), row3, Scale(56), Scale(24), TRUE);
 
-    // Row 4: input level meter.
-    const int row4 = Scale(136);
-    ::MoveWindow(levelLabel_, margin, row4 + Scale(2), labelWidth, rowHeight, TRUE);
-    ::MoveWindow(levelBar_, margin + labelWidth + Scale(4), row4,
+    // Row 4: exclusive-mode opt-in.
+    const int row4 = Scale(132);
+    ::MoveWindow(exclusiveCheck_, margin, row4, Scale(190), Scale(24), TRUE);
+    ::MoveWindow(exclusiveHint_, Scale(212), row4 + Scale(2), Scale(404),
+                 Scale(20), TRUE);
+
+    // Row 5: input level meter.
+    const int row5 = Scale(168);
+    ::MoveWindow(levelLabel_, margin, row5 + Scale(2), labelWidth, rowHeight, TRUE);
+    ::MoveWindow(levelBar_, margin + labelWidth + Scale(4), row5,
                  Scale(520), Scale(22), TRUE);
 
-    // Row 5: status.
-    const int row5 = Scale(172);
-    ::MoveWindow(statusLabel_, margin, row5, Scale(600), Scale(52), TRUE);
+    // Row 6: status.
+    const int row6 = Scale(204);
+    ::MoveWindow(statusLabel_, margin, row6, Scale(600), Scale(52), TRUE);
 
-    // Row 6: buttons.
-    const int row6 = Scale(236);
-    ::MoveWindow(startButton_, Scale(96), row6, buttonWidth, buttonHeight, TRUE);
-    ::MoveWindow(stopButton_, Scale(228), row6, buttonWidth, buttonHeight, TRUE);
-    ::MoveWindow(quitButton_, Scale(528), row6, Scale(88), buttonHeight, TRUE);
+    // Row 7: buttons.
+    const int row7 = Scale(268);
+    ::MoveWindow(startButton_, Scale(96), row7, buttonWidth, buttonHeight, TRUE);
+    ::MoveWindow(stopButton_, Scale(228), row7, buttonWidth, buttonHeight, TRUE);
+    ::MoveWindow(quitButton_, Scale(528), row7, Scale(88), buttonHeight, TRUE);
 
-    // Row 7: hint.
-    ::MoveWindow(hintLabel_, margin, Scale(284), Scale(600), Scale(20), TRUE);
+    // Row 8: hint.
+    ::MoveWindow(hintLabel_, margin, Scale(312), Scale(600), Scale(20), TRUE);
 }
 
 void MainWindow::LoadSettings()
@@ -504,6 +533,7 @@ void MainWindow::SaveSettings()
         std::clamp(ReadIntControl(prefillEdit_, settings_.prefillMs), 5, 1000);
     settings_.periodMs =
         std::clamp(ReadIntControl(periodEdit_, settings_.periodMs), 0, 1000);
+    settings_.exclusive = ExclusiveChecked();
 
     SettingsStore::Save(settings_);
 }
@@ -518,6 +548,16 @@ void MainWindow::ApplySettingsToControls()
                    (std::to_wstring(settings_.volumePercent) + L"%").c_str());
     SetWindowTextW(prefillEdit_, std::to_wstring(settings_.prefillMs).c_str());
     SetWindowTextW(periodEdit_, std::to_wstring(settings_.periodMs).c_str());
+    if (exclusiveCheck_ != nullptr) {
+        ::SendMessageW(exclusiveCheck_, BM_SETCHECK,
+                       settings_.exclusive ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+}
+
+bool MainWindow::ExclusiveChecked() const
+{
+    return exclusiveCheck_ != nullptr &&
+           ::SendMessageW(exclusiveCheck_, BM_GETCHECK, 0, 0) == BST_CHECKED;
 }
 
 void MainWindow::RefreshDeviceLists()
@@ -660,6 +700,11 @@ bool MainWindow::BuildConfig(EngineConfig& config)
     config.prefillMs = prefill;
     config.preferredPeriodMs = period;
     config.useLowLatency = true;
+    // Exclusive output only: Realtek's exclusive capture path overlaps packets
+    // on this driver, while exclusive rendering is reliable.
+    settings_.exclusive = ExclusiveChecked();
+    config.exclusiveCapture = false;
+    config.exclusiveRender = settings_.exclusive;
     return true;
 }
 
@@ -713,7 +758,8 @@ void MainWindow::UpdateUiState()
     ::EnableWindow(outputCombo_, !running_);
     ::EnableWindow(refreshButton_, !running_);
     ::EnableWindow(prefillEdit_, !running_);
-    ::EnableWindow(periodEdit_, !running_);
+    ::EnableWindow(periodEdit_, !running_ && !ExclusiveChecked());
+    ::EnableWindow(exclusiveCheck_, !running_);
     ::EnableWindow(volumeSlider_, TRUE);
 }
 
@@ -751,7 +797,10 @@ void MainWindow::UpdateFromEngine()
     status += L"  |  时钟 ";
     status += FormatSigned(stats.driftCorrectionPpm);
     status += L" ppm  |  ";
-    status += stats.renderUsingAudioClient3 ? L"IAudioClient3" : L"IAudioClient";
+    status += (stats.captureExclusive || stats.renderExclusive)
+                  ? L"独占"
+                  : (stats.renderUsingAudioClient3 ? L"IAudioClient3"
+                                                   : L"IAudioClient");
     if (stats.renderPeriodFrames > 0 && stats.renderSampleRate > 0) {
         status += L" 周期 ";
         status += FormatFixed(static_cast<double>(stats.renderPeriodFrames) * 1000.0 /

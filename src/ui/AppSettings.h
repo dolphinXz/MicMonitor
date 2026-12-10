@@ -10,6 +10,7 @@ struct AppSettings {
     int volumePercent = 80;
     int prefillMs = 40;
     int periodMs = 0;
+    bool exclusive = false;
 };
 
 // INI-backed persistence in %LOCALAPPDATA%\MicMonitor\settings.ini.

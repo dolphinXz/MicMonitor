@@ -13,6 +13,8 @@ Windows 原生低延迟麦克风耳机返听工具。点击开始后，把所选
 - 设置持久化（设备、音量、预填、周期）
 - 系统托盘（关闭窗口后继续在后台运行）
 - `IAudioClient3` 低延迟共享流优先，自动回退 `IAudioClient`
+- **独占输出（可选）**：耳机输出缓冲 22 ms → 3.33 ms；开启后其他应用无法再用该耳机发声
+- 启动时丢弃多余环形缓冲（启动裁剪），延迟立即落在设定值
 
 > 延迟说明：项目**尚未完成端到端延迟的物理测量**，不对外宣称延迟数值。
 > 测量方案见 [docs/latency-measurement.md](docs/latency-measurement.md)。
@@ -41,7 +43,9 @@ GUI：运行 `MicMonitor.exe`，选择输入/输出设备与音量，点击「�
 micmonitor_cli                                  # 列出设备
 micmonitor_cli --in 0 --out 1 --volume 0.8      # 启动返听，按任意键停止
 micmonitor_cli --in 0 --out 1 --seconds 30 --prefill 40 --period 0
-micmonitor_cli --in 0 --out 1 --no-low-latency  # 强制回退 IAudioClient
+micmonitor_cli --in 0 --out 1 --exclusive        # 独占输出（最低延迟）
+micmonitor_cli --in 0 --out 1 --no-low-latency   # 强制回退 IAudioClient
+wasapi_probe                                     # 诊断：端点周期/格式能力
 ```
 
 设置文件：`%LOCALAPPDATA%\MicMonitor\settings.ini`
@@ -72,4 +76,5 @@ docs/stages/ 各阶段开发报告
 - [V0.3 IAudioClient3](docs/stages/V0.3.md)
 - [V0.4 热插拔/恢复/时钟同步](docs/stages/V0.4.md)
 - [V1.0 UI/持久化/托盘/打包](docs/stages/V1.0.md)
+- [V1.1 最低延迟优化（独占输出/启动裁剪）](docs/stages/V1.1.md)
 - [测试报告](docs/test-report.md)

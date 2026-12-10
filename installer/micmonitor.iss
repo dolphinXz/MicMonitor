@@ -4,7 +4,7 @@
 ; The script expects MicMonitor.exe (and optionally micmonitor_cli.exe) in ..\build.
 
 #define MyAppName "MicMonitor"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppExeName "MicMonitor.exe"
 
 [Setup]
